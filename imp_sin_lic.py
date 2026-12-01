@@ -20,9 +20,10 @@ Salidas:
     (DIAS LICENCIA limitado a 30).
 
 Uso por línea de comandos (sin ingreso manual):
-    python imp_sin_lic.py "JULIO 2026.xlsx"
-  Busca los meses anteriores, Equivalencias, parámetros y empleados en la
-  misma carpeta del archivo.
+    python imp_sin_lic.py "JULIO 2026.xlsx"                  (EST)
+    python imp_sin_lic.py "CIERRE TWRRHH MAYO 2026.xlsx" TWRRHH
+  La empresa (EST / TWRRHH) se detecta sola si no se indica. Busca los meses
+  anteriores, Equivalencias, parámetros y empleados en la misma carpeta.
 """
 
 import io
@@ -30,6 +31,8 @@ import os
 import re
 import sys
 import glob
+import calendar
+import datetime as dt
 
 import openpyxl
 from openpyxl.styles import Font, PatternFill
@@ -42,12 +45,147 @@ COL_SIS        = 'IMP SL SIS'
 NO_ENCONTRADO  = 'Imp no encontrado'
 FILA_ENCABEZADO = 8          # en el archivo mensual de TW
 
+# Nombres alternativos de columnas clave según la empresa de TW
+# (TWEST usa el primero; TWRRHH usa los alias).
+ALIAS_COLUMNAS = {
+    'DIAS LICENCIA': ('DIAS LICENCIA', 'DIAS LICENCIA MEDICA', 'DÍAS LICENCIA',
+                      'DÍAS LICENCIA MÉDICA'),
+    'LIQUIDO': ('LIQUIDO', 'LIQUIDO A PAGO', 'LÍQUIDO', 'LÍQUIDO A PAGO'),
+    'FICHA': ('FICHA',),
+    'RUT': ('RUT',),
+}
+
+
+def col_clave(hdr, clave, obligatoria=True):
+    """Índice de la columna `clave` en hdr, probando sus alias.
+    Si no está y es obligatoria, lanza un ValueError con un mensaje claro."""
+    for alias in ALIAS_COLUMNAS.get(clave, (clave,)):
+        if alias in hdr:
+            return hdr.index(alias)
+    if not obligatoria:
+        return None
+    raise ValueError(
+        f"El archivo mensual no tiene la columna '{clave}' en la fila "
+        f"{FILA_ENCABEZADO} (se buscó: {', '.join(ALIAS_COLUMNAS.get(clave, (clave,)))}).")
+
+# ─────────────────────────────────────────────────────────────────
+#  Perfiles por empresa de TeamWork
+# ─────────────────────────────────────────────────────────────────
+# Cada empresa de TW entrega el mismo informe con otros nombres de columna.
+# El perfil traduce los nombres al vocabulario de TWEST (el que usa todo el
+# código) al leer el archivo mensual y el archivo de Equivalencias; los
+# archivos no se modifican. EST queda exactamente como antes (perfil vacío).
+PERFIL_DEFECTO = 'EST'
+PERFILES = {
+    'EST': {
+        'nombre': 'Teamwork EST',
+        'id_empresa': None,            # sin filtro en EmpleadosTW
+        'renombrar': {},
+        'duplicadas': {},
+        'vacaciones_en_imponible': False,
+        'excluir_exentos_cuadratura': set(),
+        'contrato_por_fecha': False,   # si una ficha se repite, gana la última fila
+        'equivalencias': 'Equivalencias Tw.xlsx',
+    },
+    'TWRRHH': {
+        'nombre': 'Teamwork RRHH',
+        'id_empresa': 'TWRRHH',        # 17 fichas TWRRHH existen también en TWC
+        'renombrar': {                 # nombre TWRRHH -> nombre TWEST
+            'DIAS LICENCIA MEDICA': 'DIAS LICENCIA',
+            'LIQUIDO A PAGO': 'LIQUIDO',
+            'FONASA 7%': 'FONASA',
+            'VALOR ISAPRE': 'ISAPRE',
+            'NOMBRE ISAPRE': 'INST SALUD',
+            'IMPUESTO DOBLE CONTRATO': 'IMPUESTO UNICO DOBLE CONTRATO',
+            'APV (REGIMEN A)': 'APV REG (A)',
+            'APV OTRA INST.': 'OTROS APV',
+            'SUELDO VACACIONES': 'SUELDO POR VACACIONES',
+            'TOTAL HABERES IMPONIBLES': 'BASE TOTAL IMPONIBLE',
+            'F. INICIO': 'FECHA INICIO',
+            'F. TERMINO': 'FECHA TERMINO',
+        },
+        # columna repetida: 1ª aparición, 2ª aparición
+        'duplicadas': {'SEGURO CESANTIA': ('SEG SES TRAB', 'SEGURO CESANTIA EMPLEADOR')},
+        'vacaciones_en_imponible': True,     # SUELDO VACACIONES está en el imponible
+        # SOBREGIRO queda fuera de T. HABERES NO IMPONIBLES, pero sí cuenta para
+        # el líquido (con líquido 0, sobregiro = descuentos - haberes), igual que EST
+        'excluir_exentos_cuadratura': set(),
+        'contrato_por_fecha': True,          # ficha 2026030427 tiene 2 contratos
+        'equivalencias': 'Equivalencias TWRRHH.xlsx',
+    },
+}
+
+
+def perfil_de(perfil=None):
+    if perfil and perfil not in PERFILES:
+        raise ValueError(f"Perfil de empresa desconocido: {perfil}")
+    return PERFILES[perfil or PERFIL_DEFECTO]
+
+
+def normalizar_encabezado(hdr, perfil=None):
+    """Encabezado del archivo mensual traducido a los nombres de TWEST."""
+    p = perfil_de(perfil)
+    ren, dup = p['renombrar'], p['duplicadas']
+    if not ren and not dup:
+        return list(hdr)
+    vistos, out = {}, []
+    for h in hdr:
+        if h in dup:
+            k = vistos.get(h, 0)
+            vistos[h] = k + 1
+            out.append(dup[h][k] if k < len(dup[h]) else h)
+        else:
+            out.append(ren.get(h, h))
+    return out
+
+
+def nombre_equivalencia(col, perfil=None):
+    """Nombre de una fila de Equivalencias traducido igual que el encabezado."""
+    p = perfil_de(perfil)
+    if col in p['duplicadas']:
+        return p['duplicadas'][col][0]
+    return p['renombrar'].get(col, col)
+
+
+def detectar_perfil(hdr):
+    """Perfil que corresponde a un encabezado (para avisar si no calza)."""
+    h = set(hdr)
+    if 'LIQUIDO A PAGO' in h or 'DIAS LICENCIA MEDICA' in h:
+        return 'TWRRHH'
+    if 'LIQUIDO' in h or 'DIAS LICENCIA' in h:
+        return 'EST'
+    return None
+
+
+def perfil_de_archivo(fuente):
+    """Perfil detectado en la fila de encabezado de un archivo mensual."""
+    try:
+        _, _, it = _filas_tw(fuente)
+        cab = [next(it, ()) for _ in range(FILA_ENCABEZADO)]
+        return detectar_perfil([str(h).strip() for h in cab[-1] if h is not None])
+    except Exception:
+        return None
+
+
+def clave_ficha(v):
+    """FICHA como texto ('2026010130', no '2026010130.0')."""
+    if v is None:
+        return ''
+    if isinstance(v, float) and v.is_integer():
+        v = int(v)
+    return str(v).strip()
+
+
 # Haberes afectos que TeamWork resta de la base imponible
+# (los tres últimos son los nombres de TWRRHH)
 HABERES_NEGATIVOS = {
     'DESCTO. HORAS ATRASO',
     'DESCTO. HORAS ATRASO PT',
     'HORAS NO TRABAJADAS $',
     'DESC. PAGO EN EXC. IMPONIBLE',
+    '$ HORAS NO TRABAJADAS',
+    'HORAS NO TRAB. PT',
+    'DES.PAGO EXCESO IMPO.',
 }
 
 MESES_ES = {
@@ -141,8 +279,9 @@ def _hoja_tw(wb):
 #  Carga de referencias
 # ─────────────────────────────────────────────────────────────────
 
-def cargar_haberes_afectos(equiv_fuente):
-    """Nombres de columnas TW clasificadas como 'Haber afecto'."""
+def cargar_haberes_afectos(equiv_fuente, perfil=None):
+    """Nombres de columnas TW clasificadas como 'Haber afecto' (con los
+    nombres traducidos según el perfil)."""
     wb = _wb(equiv_fuente)
     ws = wb.worksheets[0]
     cols = set()
@@ -152,8 +291,10 @@ def cargar_haberes_afectos(equiv_fuente):
         id_c = str(row[1] or '').strip()
         tipo = str(row[2] or '').strip()
         if tipo == 'Haber afecto' and id_c != 'No aplica concepto':
-            cols.add(str(row[0]).strip())
+            cols.add(nombre_equivalencia(str(row[0]).strip(), perfil))
     wb.close()
+    if perfil_de(perfil)['vacaciones_en_imponible']:
+        cols.add('SUELDO POR VACACIONES')
     return cols
 
 
@@ -171,9 +312,45 @@ def cargar_topes(params_fuente):
     return topes
 
 
-def cargar_contratos(emp_fuente, avance=None):
+def fecha(v):
+    """Fecha de EmpleadosTW ('01-05-2019', '01/05/2019', datetime) o None."""
+    if v in (None, ''):
+        return None
+    if isinstance(v, dt.datetime):
+        return v.date()
+    if isinstance(v, dt.date):
+        return v
+    s = str(v).strip()[:10]
+    for f in ('%d-%m-%Y', '%d/%m/%Y', '%Y-%m-%d'):
+        try:
+            return dt.datetime.strptime(s, f).date()
+        except ValueError:
+            pass
+    return None
+
+
+def elegir_contrato(lista, periodo):
+    """Contrato de la ficha vigente en el período ('AAAA-MM'). Entre varios
+    vigentes, el de inicio más reciente; si ninguno está vigente, el último
+    que haya comenzado antes del fin de mes."""
+    if len(lista) == 1 or not periodo:
+        return lista[-1]
+    y, m = map(int, periodo.split('-'))
+    ini_mes = dt.date(y, m, 1)
+    fin_mes = dt.date(y, m, calendar.monthrange(y, m)[1])
+    vig = [c for c in lista
+           if (c['inicio'] is None or c['inicio'] <= fin_mes)
+           and (c['termino'] is None or c['termino'] >= ini_mes)]
+    cand = vig or [c for c in lista if c['inicio'] and c['inicio'] <= fin_mes] or lista
+    return max(cand, key=lambda c: c['inicio'] or dt.date.min)
+
+
+def cargar_contratos(emp_fuente, avance=None, perfil=None, periodo=None):
     """{FICHA ('Nombre del contrato'): {'contrato': 'Contrato', 'sueldo_base': 'Sueldo Base'}}
+    Con perfil TWRRHH solo toma los contratos de esa empresa (Id empresa) y,
+    si una ficha tiene varios, el vigente en `periodo` ('AAAA-MM').
     avance(fraccion): opcional, informa el avance de la lectura (0..1)."""
+    p = perfil_de(perfil)
     _, total, it = er.leer_hoja(emp_fuente)
     next(it, None)                                   # fila 1: título
     hdr = [str(h).strip() if h else '' for h in (next(it, None) or [])]
@@ -182,30 +359,49 @@ def cargar_contratos(emp_fuente, avance=None):
     i_con = next(hdr.index(c) for c in ('Contrato', 'N° Contrato', 'Nº Contrato',
                                         'N° contrato') if c in hdr)
     i_sb = next((hdr.index(c) for c in ('Sueldo Base', 'Base contrato') if c in hdr), None)
-    i_rut = next((hdr.index(c) for c in ('Rut', 'RUT') if c in hdr), None)
-    contratos = {}
+    i_rut = next((hdr.index(c) for c in ('Rut', 'RUT', 'Rut Empleado') if c in hdr), None)
+    i_emp = next((hdr.index(c) for c in ('Id empresa', 'Empresa') if c in hdr), None)
+    i_ini = next((hdr.index(c) for c in ('Fecha Inicio Contrato', 'Fecha inicio',
+                                         'Fecha Inicio') if c in hdr), None)
+    i_ter = next((hdr.index(c) for c in ('Fecha Termino Contrato', 'Fecha término',
+                                         'Fecha Termino') if c in hdr), None)
+    empresa = p['id_empresa']
+    if empresa and i_emp is None:
+        raise ValueError("El listado de empleados no tiene la columna 'Id empresa': "
+                         f"no se pueden separar los contratos de {empresa}.")
+    val = lambda r, i: r[i] if i is not None and i < len(r) else None
+    por_ficha = {}
     for k, r in enumerate(it):
         _avisar(avance, k, total, 2000)
         if not r or r[i_fic] is None:
+            continue
+        if empresa and str(val(r, i_emp) or '').strip() != empresa:
             continue
         c = r[i_con]
         if isinstance(c, float) and c.is_integer():
             c = int(c)
         sb = n(r[i_sb]) if i_sb is not None and i_sb < len(r) else 0.0
         rut = normalizar_rut(r[i_rut]) if i_rut is not None and i_rut < len(r) else ''
-        contratos[str(r[i_fic]).strip()] = {'contrato': c, 'sueldo_base': sb, 'rut': rut}
-    return contratos
+        d = {'contrato': c, 'sueldo_base': sb, 'rut': rut}
+        if p['contrato_por_fecha']:
+            d.update(inicio=fecha(val(r, i_ini)), termino=fecha(val(r, i_ter)))
+            por_ficha.setdefault(clave_ficha(r[i_fic]), []).append(d)
+        else:
+            por_ficha[clave_ficha(r[i_fic])] = [d]
+    return {f: elegir_contrato(lst, periodo) for f, lst in por_ficha.items()}
 
 
-def leer_mes(fuente, haberes_afectos, avance=None):
+def leer_mes(fuente, haberes_afectos, avance=None, perfil=None):
     """Lee un archivo mensual de TW.
     Retorna {'periodo': 'AAAA-MM', 'fichas': {FICHA: {...}}}.
     avance(fraccion): opcional, informa el avance de la lectura (0..1)."""
     _, total, it = _filas_tw(fuente)
     cab = [next(it, ()) for _ in range(FILA_ENCABEZADO)]
     periodo = parsear_periodo(cab[1][0] if cab[1] else '')
-    hdr = [str(h).strip() if h is not None else '' for h in cab[-1]]
-    i_fic, i_rut, i_lic = hdr.index('FICHA'), hdr.index('RUT'), hdr.index(COL_DIAS_LIC)
+    hdr = normalizar_encabezado([str(h).strip() if h is not None else '' for h in cab[-1]],
+                                perfil)
+    i_fic, i_rut = col_clave(hdr, 'FICHA'), col_clave(hdr, 'RUT')
+    i_lic = col_clave(hdr, COL_DIAS_LIC)
     afectos = [(i, c) for i, c in enumerate(hdr) if c in haberes_afectos]
 
     fichas = {}
@@ -217,7 +413,7 @@ def leer_mes(fuente, haberes_afectos, avance=None):
         for i, c in afectos:
             v = n(r[i]) if i < len(r) else 0.0
             suma += -v if c in HABERES_NEGATIVOS else v
-        fichas[str(r[i_fic]).strip()] = {
+        fichas[clave_ficha(r[i_fic])] = {
             'rut': normalizar_rut(r[i_rut]),
             'dias_lic': n(r[i_lic]),
             'suma_afectos': suma,
@@ -299,15 +495,16 @@ def _entrada_rapida(fuente, por_ficha, imp_manual, avance=None):
     if len(filas) < FILA_ENCABEZADO:
         return None
     hdr = [str(h).strip() if h is not None else '' for h in filas[FILA_ENCABEZADO - 1]]
-    if COL_DIAS_LIC not in hdr or 'FICHA' not in hdr:
+    i_lic = col_clave(hdr, COL_DIAS_LIC, obligatoria=False)
+    i_fic = col_clave(hdr, 'FICHA', obligatoria=False)
+    if i_lic is None or i_fic is None:
         return None
-    i_lic, i_fic = hdr.index(COL_DIAS_LIC), hdr.index('FICHA')
     valores = {}
     for nfila, r in enumerate(filas[FILA_ENCABEZADO:], start=FILA_ENCABEZADO + 1):
         ficha = r[i_fic] if i_fic < len(r) else None
         if ficha in (None, ''):
             continue
-        res = por_ficha.get(str(ficha).strip())
+        res = por_ficha.get(clave_ficha(ficha))
         if res is None:
             valores[nfila] = (0, 0)
         else:
@@ -341,8 +538,8 @@ def generar_entrada_con_columna(fuente, resultados, imp_manual=None, avance=None
     ws = _hoja_tw(wb)
     hdr = [str(c.value).strip() if c.value is not None else ''
            for c in ws[FILA_ENCABEZADO]]
-    col_lic = hdr.index(COL_DIAS_LIC) + 1          # 1-based
-    col_fic = hdr.index('FICHA') + 1
+    col_lic = col_clave(hdr, COL_DIAS_LIC) + 1     # 1-based
+    col_fic = col_clave(hdr, 'FICHA') + 1
     col_imp, col_sis = col_lic + 1, col_lic + 2
 
     ws.insert_cols(col_imp, amount=2)
@@ -368,7 +565,7 @@ def generar_entrada_con_columna(fuente, resultados, imp_manual=None, avance=None
         ficha = ws.cell(r, col_fic).value
         if ficha in (None, ''):
             continue
-        res = por_ficha.get(str(ficha).strip())
+        res = por_ficha.get(clave_ficha(ficha))
         if res is None:
             imp, sis = 0, 0
         else:
@@ -422,7 +619,7 @@ SIN_LISTADO_COLS = ['RUT', 'FICHA', 'NOMBRE', 'Area de Negocio', 'AGENCIA', 'CAR
 SIN_LISTADO_HEADERS = SIN_LISTADO_COLS + ['FICHAS DEL RUT EN EL LISTADO']
 
 
-def sin_listado(mes_fuente, contratos):
+def sin_listado(mes_fuente, contratos, perfil=None):
     """Fichas del mes que no están en el listado de empleados, con sus datos
     del archivo de TeamWork y las otras fichas que el mismo RUT sí tiene en
     el listado (ayuda a detectar un cambio de ficha)."""
@@ -432,14 +629,15 @@ def sin_listado(mes_fuente, contratos):
             por_rut.setdefault(d['rut'], []).append(ficha)
     _, _, it = _filas_tw(mes_fuente)
     cab = [next(it, ()) for _ in range(FILA_ENCABEZADO)]
-    hdr = [str(h).strip() if h is not None else '' for h in cab[-1]]
-    i_fic, i_rut = hdr.index('FICHA'), hdr.index('RUT')
+    hdr = normalizar_encabezado([str(h).strip() if h is not None else '' for h in cab[-1]],
+                                perfil)
+    i_fic, i_rut = col_clave(hdr, 'FICHA'), col_clave(hdr, 'RUT')
     idx = [(c, hdr.index(c)) for c in SIN_LISTADO_COLS if c in hdr]
     filas = []
     for r in it:
         if not r or i_fic >= len(r) or r[i_fic] in (None, ''):
             continue
-        ficha = str(r[i_fic]).strip()
+        ficha = clave_ficha(r[i_fic])
         if ficha in contratos:
             continue
         f = {c: (r[i] if i < len(r) else None) for c, i in idx}
@@ -503,32 +701,36 @@ CUADRATURA_HEADERS = ['RUT', 'FICHA', 'HABERES AFECTOS', 'HABERES EXENTOS', 'TOT
                       'LIQUIDO CALCULADO', 'LIQUIDO TW', 'DIFERENCIA']
 
 
-def cargar_tipos(equiv_fuente):
-    """{columna TW: tipo} según Equivalencias Tw.xlsx."""
+def cargar_tipos(equiv_fuente, perfil=None):
+    """{columna TW: tipo} según Equivalencias (nombres traducidos según el perfil)."""
     wb = _wb(equiv_fuente)
     tipos = {}
     for row in wb.worksheets[0].iter_rows(values_only=True):
         if row and row[0] and row[0] != 'Nombre columna':
-            tipos[str(row[0]).strip()] = str(row[2] or '').strip()
+            tipos[nombre_equivalencia(str(row[0]).strip(), perfil)] = str(row[2] or '').strip()
     wb.close()
     return tipos
 
 
-def cuadratura_liquido(fuente, equiv_fuente, avance=None):
+def cuadratura_liquido(fuente, equiv_fuente, avance=None, perfil=None):
     """Por ficha: LIQUIDO = (haberes afectos + exentos) - (desc. legales + descuentos).
     Retorna lista de dicts con los totales y la diferencia contra LIQUIDO."""
-    tipos = cargar_tipos(equiv_fuente)
+    tipos = cargar_tipos(equiv_fuente, perfil)
+    excl_ex = perfil_de(perfil)['excluir_exentos_cuadratura']
     _, total, it = _filas_tw(fuente)
     cab = [next(it, ()) for _ in range(FILA_ENCABEZADO)]
-    hdr = [str(h).strip() if h is not None else '' for h in cab[-1]]
+    hdr = normalizar_encabezado([str(h).strip() if h is not None else '' for h in cab[-1]],
+                                perfil)
 
     def cols(tipo):
         return [(i, c) for i, c in enumerate(hdr)
                 if tipos.get(c) == tipo and c not in COLS_EXCLUIDAS_CUADRATURA]
     c_af = cols('Haber afecto') + [(i, c) for i, c in enumerate(hdr)
                                    if c in HABERES_AFECTOS_EXTRA and tipos.get(c) != 'Haber afecto']
-    c_ex, c_dl, c_de = cols('Haber exento'), cols('Descuento Legal'), cols('Descuento')
-    i_fic, i_rut, i_liq = hdr.index('FICHA'), hdr.index('RUT'), hdr.index('LIQUIDO')
+    c_ex = [(i, c) for i, c in cols('Haber exento') if c not in excl_ex]
+    c_dl, c_de = cols('Descuento Legal'), cols('Descuento')
+    i_fic, i_rut = col_clave(hdr, 'FICHA'), col_clave(hdr, 'RUT')
+    i_liq = col_clave(hdr, 'LIQUIDO')
 
     def suma(r, cs, negativos=False):
         t = 0.0
@@ -546,7 +748,7 @@ def cuadratura_liquido(fuente, equiv_fuente, avance=None):
         dl, de = suma(r, c_dl), suma(r, c_de)
         calc = ha + he - dl - de
         liq = n(r[i_liq])
-        filas.append({'rut': normalizar_rut(r[i_rut]), 'ficha': str(r[i_fic]).strip(),
+        filas.append({'rut': normalizar_rut(r[i_rut]), 'ficha': clave_ficha(r[i_fic]),
                       'ha': round(ha), 'he': round(he), 'dl': round(dl), 'de': round(de),
                       'calc': round(calc), 'liq': round(liq), 'dif': round(liq - calc)})
     return filas
@@ -673,15 +875,19 @@ def _buscar(carpeta, *patrones):
     raise FileNotFoundError(f"No se encontró {patrones[0]} en {carpeta}")
 
 
-def main(ruta_mes):
+def main(ruta_mes, perfil=None):
     carpeta = os.path.dirname(os.path.abspath(ruta_mes))
+    perfil = perfil or perfil_de_archivo(ruta_mes) or PERFIL_DEFECTO
+    print(f"Empresa: {perfil_de(perfil)['nombre']}")
     print("Cargando referencias…")
-    afectos   = cargar_haberes_afectos(_buscar(carpeta, 'Equivalencias Tw.xlsx'))
+    afectos   = cargar_haberes_afectos(_buscar(carpeta, perfil_de(perfil)['equivalencias']),
+                                       perfil)
     topes     = cargar_topes(_buscar(carpeta, 'parametrosMe*suales.xlsx'))
-    contratos = cargar_contratos(_buscar(carpeta, 'EmpleadosTW.xlsx', 'empleadostw.xlsx'))
 
     print(f"Leyendo {os.path.basename(ruta_mes)}…")
-    actual = leer_mes(ruta_mes, afectos)
+    actual = leer_mes(ruta_mes, afectos, perfil=perfil)
+    contratos = cargar_contratos(_buscar(carpeta, 'EmpleadosTW.xlsx', 'empleadostw.xlsx'),
+                                 perfil=perfil, periodo=actual['periodo'])
 
     previos = []
     y, m = map(int, actual['periodo'].split('-'))
@@ -689,11 +895,16 @@ def main(ruta_mes):
         m -= 1
         if m == 0:
             y, m = y - 1, 12
-        ruta = os.path.join(carpeta, f"{NOMBRE_MES[m]} {y}.xlsx")
-        if not os.path.exists(ruta):
+        # "JULIO 2026.xlsx" (EST) o "CIERRE TWRRHH ABRIL 2026.xlsx" (TWRRHH)
+        cand = [x for x in glob.glob(os.path.join(carpeta, '*.xlsx'))
+                if f"{NOMBRE_MES[m]} {y}" in os.path.basename(x).upper()
+                and not os.path.basename(x).startswith('~$')
+                and tipo_por_nombre(x) is None]
+        if not cand:
             break
+        ruta = sorted(cand, key=len)[0]
         print(f"Leyendo {os.path.basename(ruta)}…")
-        previos.append(leer_mes(ruta, afectos))
+        previos.append(leer_mes(ruta, afectos, perfil=perfil))
 
     resultados, adv = calcular(actual, previos, topes, contratos)
     for a in adv:
@@ -714,7 +925,7 @@ def main(ruta_mes):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 2:
+    if len(sys.argv) not in (2, 3):
         print(__doc__)
         sys.exit(1)
-    main(sys.argv[1])
+    main(sys.argv[1], sys.argv[2] if len(sys.argv) == 3 else None)

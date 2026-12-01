@@ -22,12 +22,7 @@ import imp_sin_lic as isl
 #  CONSTANTES / REGLAS DE NEGOCIO
 # ─────────────────────────────────────────────────────────────────
 
-HABERES_NEGATIVOS = {
-    'DESCTO. HORAS ATRASO',
-    'DESCTO. HORAS ATRASO PT',
-    'HORAS NO TRABAJADAS $',
-    'DESC. PAGO EN EXC. IMPONIBLE',
-}
+HABERES_NEGATIVOS = isl.HABERES_NEGATIVOS   # incluye los nombres de TWRRHH
 
 EXCLUIR_DE_EXENTOS = set()   # SOBREGIRO (compensaSobre) sí entra en rentas no gravadas
 
@@ -143,6 +138,7 @@ DESC_LEGAL_MANUALES = {
     'AFP', 'FONASA', 'ISAPRE', 'IMPUESTO UNICO',
     'IMPUESTO UNICO DOBLE CONTRATO', 'SEG SES TRAB',
     'APV', 'APV REG (A)', 'OTROS APV', 'LIQUIDO', 'SUELDO DEL MES',
+    'COTIZACION VOLUNTARIA AFP (APV)',          # solo existe en TWRRHH
 }
 
 OUTPUT_HEADERS = [
@@ -250,14 +246,14 @@ def get_afecto(id_concepto, base_afp, base_ces, base_imp, suma_afectos):
 #  FUNCIONES DE CARGA DE ARCHIVOS (desde bytes en memoria)
 # ─────────────────────────────────────────────────────────────────
 
-def cargar_equivalencias(file_bytes):
+def cargar_equivalencias(file_bytes, perfil=None):
     wb = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True, read_only=True)
     ws = wb.active
     equiv = {}
     for row in ws.iter_rows(values_only=True):
         if not row[0] or row[0] == 'Nombre columna':
             continue
-        col_name    = str(row[0]).strip()
+        col_name    = isl.nombre_equivalencia(str(row[0]).strip(), perfil)
         id_concepto = str(row[1]).strip() if row[1] else ''
         tipo        = str(row[2]).strip() if row[2] else ''
         obs         = str(row[3]).strip() if row[3] else ''
@@ -279,13 +275,19 @@ ALIAS_EMPLEADOS = {
     'Id Mutual':           ['Mutual'],
     '% Mutual':            ['Tasa Mutual', 'Tasa mutual'],
     'Id CCAF':             ['CCAF'],
+    'Fecha inicio':        ['Fecha Inicio Contrato', 'Fecha Inicio'],
+    'Fecha termino':       ['Fecha Termino Contrato', 'Fecha Termino'],
 }
 
 
-def cargar_empleados(file_bytes, avance=None):
+def cargar_empleados(file_bytes, avance=None, perfil=None):
     """Lee el maestro de empleados fila a fila (streaming) y guarda solo las
     columnas que usa la app. Evita cargar el Excel completo en memoria, que
-    con listados grandes (~180 mil filas x 189 columnas) colgaba la app."""
+    con listados grandes (~180 mil filas x 189 columnas) colgaba la app.
+    Retorna {FICHA: [contratos]}; elegir_empleado() deja uno por ficha.
+    Con perfil TWRRHH solo lee los contratos de esa empresa (Id empresa)."""
+    p = isl.perfil_de(perfil)
+    empresa = p['id_empresa']
     _, total, it = er.leer_hoja(file_bytes)
     next(it, None)                       # fila 1: título
     headers = [str(h).strip() if h else '' for h in (next(it, None) or [])]
@@ -302,6 +304,9 @@ def cargar_empleados(file_bytes, avance=None):
                 idx[canon] = pos[nombre]
                 break
 
+    if empresa and 'Id empresa' not in idx:
+        raise ValueError("El listado de empleados no tiene la columna 'Id empresa': "
+                         f"no se pueden separar los contratos de {empresa}.")
     empleados = {}
     for k, row in enumerate(it):
         if avance and total and k % 2000 == 0:
@@ -309,13 +314,25 @@ def cargar_empleados(file_bytes, avance=None):
         if not row or not row[0]:
             continue
         d = {c: (row[i] if i < len(row) else None) for c, i in idx.items()}
+        if empresa and str(d.get('Id empresa') or '').strip() != empresa:
+            continue
         nc = d.get('N° Contrato')
         if isinstance(nc, float) and nc.is_integer():
             d['N° Contrato'] = int(nc)
-        key = str(d.get('Nombre del contrato') or '').strip()
+        key = isl.clave_ficha(d.get('Nombre del contrato'))
         if key:
-            empleados[key] = d
+            if p['contrato_por_fecha']:
+                d['inicio'] = isl.fecha(d.get('Fecha inicio'))
+                d['termino'] = isl.fecha(d.get('Fecha termino'))
+                empleados.setdefault(key, []).append(d)
+            else:
+                empleados[key] = [d]          # si la ficha se repite, gana la última
     return empleados
+
+
+def elegir_empleado(empleados, periodo):
+    """{FICHA: contrato vigente en el período}."""
+    return {f: isl.elegir_contrato(lst, periodo) for f, lst in empleados.items()}
 
 
 def cargar_params(file_bytes):
@@ -365,12 +382,9 @@ def cargar_tw(file_bytes, avance=None):
     """Lee la hoja de liquidaciones de TW. No depende de la hoja activa:
     busca la hoja cuya fila 2 contiene el período ("Mes a procesar: ...")
     o cuyo encabezado incluye FICHA; si no encuentra ninguna, usa la activa."""
-    def es_tw(cab):
-        fila2 = str(cab[1][0]) if len(cab) > 1 and cab[1] and cab[1][0] is not None else ''
-        tiene_ficha = any(r and 'FICHA' in [str(c).strip() for c in r if c] for r in cab)
-        return bool(parsear_periodo(fila2) or tiene_ficha)
-
-    _, total, it = er.leer_hoja(file_bytes, es_tw)
+    # Mismo criterio que la Etapa 1: período en la fila 2 o FICHA en la fila 8
+    # (no en cualquier fila: hojas auxiliares con FICHA en la fila 1 no cuentan).
+    _, total, it = er.leer_hoja(file_bytes, isl._es_hoja_tw)
     rows = []
     for k, r in enumerate(it):
         if avance and total and k % 200 == 0:
@@ -384,7 +398,7 @@ def cargar_tw(file_bytes, avance=None):
 # ─────────────────────────────────────────────────────────────────
 
 def procesar(tw_bytes, equiv_bytes, emp_bytes, params_bytes, cot_bytes, asig_bytes=None,
-             progress_callback=None, log_callback=None, paso_callback=None):
+             progress_callback=None, log_callback=None, paso_callback=None, perfil=None):
     """
     Ejecuta la transformación completa y retorna (output_rows, advertencias, stats).
     paso_callback(clave): avisa el inicio de cada paso
@@ -404,13 +418,16 @@ def procesar(tw_bytes, equiv_bytes, emp_bytes, params_bytes, cot_bytes, asig_byt
     # ── Cargar referencias ──────────────────────────────────────────
     paso('equiv')
     log("Cargando Equivalencias Tw.xlsx…")
-    equiv = cargar_equivalencias(equiv_bytes)
+    pf = isl.perfil_de(perfil)
+    log(f"Empresa: {pf['nombre']}")
+    equiv = cargar_equivalencias(equiv_bytes, perfil)
     log(f"  ✓ {len(equiv)} equivalencias")
 
     paso('emp')
     log("Cargando empleadostw.xlsx…")
-    empleados = cargar_empleados(emp_bytes, progress_callback)
-    log(f"  ✓ {len(empleados)} empleados")
+    empleados = cargar_empleados(emp_bytes, progress_callback, perfil)
+    log(f"  ✓ {len(empleados)} fichas"
+        + (f" de {pf['id_empresa']}" if pf['id_empresa'] else ""))
 
     paso('refs')
     log("Cargando parametrosMesuales.xlsx…")
@@ -509,8 +526,10 @@ def procesar(tw_bytes, equiv_bytes, emp_bytes, params_bytes, cot_bytes, asig_byt
     if not periodo:
         raise ValueError("No se pudo detectar el período en la fila 2 de tw.xlsx")
     log(f"  ✓ Período detectado: {periodo}")
+    empleados = elegir_empleado(empleados, periodo)
 
-    tw_hdrs = [str(h).strip() if h is not None else '' for h in tw_rows_all[7]]
+    tw_hdrs = isl.normalizar_encabezado(
+        [str(h).strip() if h is not None else '' for h in tw_rows_all[7]], perfil)
     tw_data  = tw_rows_all[8:]
     log(f"  ✓ {len(tw_data)} empleados en tw.xlsx")
 
@@ -560,6 +579,7 @@ def procesar(tw_bytes, equiv_bytes, emp_bytes, params_bytes, cot_bytes, asig_byt
         ('APV',        col_idx('APV')),
         ('APV REG (A)', col_idx('APV REG (A)')),
         ('OTROS APV',  col_idx('OTROS APV')),
+        ('COTIZACION VOLUNTARIA AFP (APV)', col_idx('COTIZACION VOLUNTARIA AFP (APV)')),
     ] if i is not None]
 
     haber_afecto_cols    = []
@@ -605,7 +625,7 @@ def procesar(tw_bytes, equiv_bytes, emp_bytes, params_bytes, cot_bytes, asig_byt
         if ficha_raw is None or str(ficha_raw).strip() == '':
             continue
 
-        ficha = str(ficha_raw).strip()
+        ficha = isl.clave_ficha(ficha_raw)
         rut   = formatear_rut(safe_val(row, IDX_RUT))
 
         dias_lic  = n(safe_val(row, IDX_DIAS_LIC))
@@ -626,6 +646,8 @@ def procesar(tw_bytes, equiv_bytes, emp_bytes, params_bytes, cot_bytes, asig_byt
         for col_name, ci, eq in haber_afecto_cols:
             v = n(safe_val(row, ci))
             suma_afectos += (-v if col_name in HABERES_NEGATIVOS else v)
+        if pf['vacaciones_en_imponible']:          # TWRRHH: SUELDO VACACIONES es imponible
+            suma_afectos += n(safe_val(row, IDX_VAC))
 
         suma_exentos = 0.0
         for col_name, ci, eq in haber_exento_cols:
@@ -1034,8 +1056,8 @@ def _periodo(nombre, datos):
 
 
 @st.cache_data(show_spinner=False)
-def _haberes(datos):
-    return sorted(isl.cargar_haberes_afectos(datos))
+def _haberes(datos, perfil):
+    return sorted(isl.cargar_haberes_afectos(datos, perfil))
 
 
 @st.cache_data(show_spinner=False)
@@ -1047,13 +1069,18 @@ def _topes(datos):
 # "repite" lo que dibujan y falla si el elemento se creó fuera de ellas.
 # Por eso no reciben el callback de avance (la barra avanza sola mientras leen).
 @st.cache_data(show_spinner=False)
-def _contratos(datos):
-    return isl.cargar_contratos(datos)
+def _contratos(datos, perfil, periodo):
+    return isl.cargar_contratos(datos, perfil=perfil, periodo=periodo)
 
 
 @st.cache_data(show_spinner=False)
-def _mes(datos, haberes):
-    return isl.leer_mes(datos, set(haberes))
+def _mes(datos, haberes, perfil):
+    return isl.leer_mes(datos, set(haberes), perfil=perfil)
+
+
+@st.cache_data(show_spinner=False)
+def _perfil_archivo(nombre, datos):
+    return isl.perfil_de_archivo(datos)
 
 
 def clasificar_meses(archivos):
@@ -1089,6 +1116,14 @@ if er.motores_rapidos():
                ", ".join(er.motores_rapidos()) + "**. En la consola ejecuta:  "
                "`pip install python-calamine xlsxwriter`  y vuelve a iniciar la app.")
 
+# ── Empresa ─────────────────────────────────────────────────────────
+perfil = st.radio("🏢 Empresa de TeamWork", list(isl.PERFILES), horizontal=True,
+                  format_func=lambda p: f"{isl.PERFILES[p]['nombre']} ({p})", key="perfil")
+pf = isl.perfil_de(perfil)
+st.caption(f"Usa **{pf['equivalencias']}**"
+           + (f" y solo los contratos **{pf['id_empresa']}** de EmpleadosTW."
+              if pf['id_empresa'] else "."))
+
 # ── Carga de archivos ───────────────────────────────────────────────
 c1, c2 = st.columns(2)
 with c1:
@@ -1107,16 +1142,27 @@ with c1:
                    (", ".join(isl.nombre_periodo(p) for p in ant) or "ninguno"))
     for x in ignorados:
         st.caption(f"⚠️ Se ignora: {x}")
+    otros = [f.name for f in meses.values()
+             if _perfil_archivo(f.name, f.getvalue()) not in (None, perfil)]
+    if otros:
+        st.warning("⚠️ Estos archivos parecen de otra empresa (sus columnas no son las de "
+                   f"{pf['nombre']}): " + ", ".join(otros) + ". Revisa la empresa elegida.")
 
 with c2:
     st.subheader("📚 Archivos de referencia")
     refs = {}
     for tipo, etiqueta in ETIQUETAS.items():
-        f = st.file_uploader(etiqueta, type=["xlsx"], key=f"ref_{tipo}")
+        if tipo == 'equiv':
+            etiqueta = f"🔄 {pf['equivalencias']}  *(mapeo de conceptos)*"
+        f = st.file_uploader(etiqueta, type=["xlsx"], key=f"ref_{tipo}_{perfil}"
+                             if tipo == 'equiv' else f"ref_{tipo}")
         if f:
             refs[tipo] = f
+    if 'equiv' in refs and ('TWRRHH' in refs['equiv'].name.upper()) != (perfil == 'TWRRHH'):
+        st.warning(f"⚠️ El archivo de Equivalencias **{refs['equiv'].name}** no parece ser "
+                   f"el de {pf['nombre']} ({pf['equivalencias']}).")
 
-firma = (_version_codigo(),
+firma = (_version_codigo(), perfil,
          tuple(sorted((f.name, f.size) for f in (archivos_mes or []))),
          tuple(sorted((t, f.name, f.size) for t, f in refs.items())), mes_proc)
 if st.session_state.get('firma') != firma:          # cambiaron los archivos
@@ -1154,16 +1200,16 @@ if st.button("▶️ Generar archivo de entrada", type="primary", disabled=not l
     av = Avance(pasos, stt)
     try:
         av.paso('refs')
-        haberes   = _haberes(refs['equiv'].getvalue())
+        haberes   = _haberes(refs['equiv'].getvalue(), perfil)
         topes     = _topes(refs['params'].getvalue())
         av.paso('emp')
-        contratos = _contratos(refs['emp'].getvalue())
+        contratos = _contratos(refs['emp'].getvalue(), perfil, mes_proc)
         av.paso(mes_proc)
-        actual = _mes(meses[mes_proc].getvalue(), haberes)
+        actual = _mes(meses[mes_proc].getvalue(), haberes, perfil)
         previos = []
         for p in anteriores:
             av.paso(p)
-            previos.append(_mes(meses[p].getvalue(), haberes))
+            previos.append(_mes(meses[p].getvalue(), haberes, perfil))
         sin_listado = [(f, d['rut']) for f, d in actual['fichas'].items()
                        if f not in contratos]
         av.paso('calc')
@@ -1172,12 +1218,13 @@ if st.button("▶️ Generar archivo de entrada", type="primary", disabled=not l
         mes_bytes = meses[mes_proc].getvalue()
         entrada = isl.generar_entrada_con_columna(mes_bytes, resultados, avance=av.avance)
         av.paso('cuad')
-        cuadratura = isl.cuadratura_liquido(entrada, refs['equiv'].getvalue(), av.avance)
+        cuadratura = isl.cuadratura_liquido(entrada, refs['equiv'].getvalue(), av.avance,
+                                            perfil=perfil)
         av.paso('desc')
         informe = isl.generar_informe(resultados)
         sin_lst_xlsx = None
         if sin_listado:
-            detalle_sin = isl.sin_listado(meses[mes_proc].getvalue(), contratos)
+            detalle_sin = isl.sin_listado(meses[mes_proc].getvalue(), contratos, perfil)
             sin_lst_xlsx = isl.generar_informe_sin_listado(detalle_sin, mes_proc)
         cuad_xlsx = isl.generar_cuadratura(cuadratura, mes_proc) if cuadratura else None
         dur = av.cerrar("Etapa 1 lista", limpiar=False)
@@ -1316,6 +1363,7 @@ if st.button("▶️ Generar archivo de salida", type="primary", disabled=not e1
             progress_callback = av.avance,
             log_callback      = log_callback,
             paso_callback     = av.paso,
+            perfil            = perfil,
         )
         av.paso('excel')
         excel = generar_excel(output_rows, av.avance)

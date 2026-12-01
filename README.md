@@ -20,6 +20,25 @@ streamlit run tw_to_rex_app.py
 
 Luego abre el navegador en `http://localhost:8501` y sigue las instrucciones de la interfaz.
 
+## Empresas (perfiles)
+
+Arriba de la pantalla se elige la empresa de TeamWork:
+
+| Perfil | Equivalencias | EmpleadosTW | Archivo mensual |
+|---|---|---|---|
+| **Teamwork EST** (`EST`) | `Equivalencias Tw.xlsx` | todos los contratos | `<MES AAAA>.xlsx` |
+| **Teamwork RRHH** (`TWRRHH`) | `Equivalencias TWRRHH.xlsx` | solo `Id empresa = TWRRHH`, contrato vigente en el mes | `CIERRE TWRRHH <MES AAAA>.xlsx` |
+
+TWRRHH entrega el mismo informe con otros nombres de columna. El perfil (`PERFILES` en
+`imp_sin_lic.py`) los traduce a los de EST al leer el archivo mensual y la Equivalencias
+(p. ej. `DIAS LICENCIA MEDICA` → `DIAS LICENCIA`, `LIQUIDO A PAGO` → `LIQUIDO`); la
+columna repetida `SEGURO CESANTIA` se lee como `SEG SES TRAB` (trabajador) y
+`SEGURO CESANTIA EMPLEADOR`. En TWRRHH, `SUELDO VACACIONES` es parte del imponible.
+Los archivos no se modifican. EST funciona igual que antes.
+
+Por línea de comandos (solo Etapa 1): `python imp_sin_lic.py "CIERRE TWRRHH MAYO 2026.xlsx" TWRRHH`
+(la empresa se detecta sola si no se indica).
+
 ## Flujo (una sola pantalla)
 
 1. **Archivos:** los meses de TeamWork se suben juntos (el mes a procesar y los anteriores);
@@ -54,5 +73,5 @@ Cada etapa muestra una barra de avance por pasos (paso actual, % y tiempo transc
 
 ## Notas
 
-- Las columnas `DESCTO. HORAS ATRASO`, `DESCTO. HORAS ATRASO PT`, `HORAS NO TRABAJADAS $` y `DESC. PAGO EN EXC. IMPONIBLE` se restan de la base imponible aunque estén clasificadas como haber afecto.
+- Las columnas `DESCTO. HORAS ATRASO`, `DESCTO. HORAS ATRASO PT`, `HORAS NO TRABAJADAS $` y `DESC. PAGO EN EXC. IMPONIBLE` (en TWRRHH: `$ HORAS NO TRABAJADAS`, `HORAS NO TRAB. PT`, `DES.PAGO EXCESO IMPO.`) se restan de la base imponible aunque estén clasificadas como haber afecto.
 - El tope AFP (83,3 UF) se aplica automáticamente.
