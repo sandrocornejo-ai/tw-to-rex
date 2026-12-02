@@ -26,7 +26,7 @@ HABERES_NEGATIVOS = isl.HABERES_NEGATIVOS   # incluye los nombres de TWRRHH
 
 EXCLUIR_DE_EXENTOS = set()   # SOBREGIRO (compensaSobre) sí entra en rentas no gravadas
 
-SIEMPRE_GENERAR = {'impuesto'}   # cesEmpleado solo se genera si su monto es distinto de cero
+SIEMPRE_GENERAR = {'impuesto', 'sueldoBase'}   # cesEmpleado solo se genera si su monto es distinto de cero
 
 MESES_ES = {
     'ENERO': '01', 'FEBRERO': '02', 'MARZO': '03', 'ABRIL': '04',
@@ -714,12 +714,11 @@ def procesar(tw_bytes, equiv_bytes, emp_bytes, params_bytes, cot_bytes, asig_byt
             ])
             n_filas_gen[0] += 1
 
-        # sueldoBase = SUELDO DEL MES + SUELDO POR VACACIONES
+        # sueldoBase = SUELDO DEL MES + SUELDO POR VACACIONES (siempre, aunque sea 0)
         v_sueldo      = n(safe_val(row, IDX_SUELDO))
         v_vac         = n(safe_val(row, IDX_VAC))
         v_sueldo_base = v_sueldo + v_vac
-        if v_sueldo_base != 0:
-            fila('sueldoBase', v_sueldo_base, monto_init=base_contrato)
+        fila('sueldoBase', v_sueldo_base, monto_init=base_contrato)
 
         # sueldoBaseVac — solo si SUELDO POR VACACIONES > 0
         if v_vac > 0:
