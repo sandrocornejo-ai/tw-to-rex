@@ -1324,6 +1324,16 @@ if e1:
         st.warning(a)
 
     if no_enc:
+        con_sb  = [r for r in no_enc if n(r.get('sueldo_base')) > 0]
+        sin_sb  = len(no_enc) - len(con_sb)
+        st.info(f"ℹ️ **No se encontró el último imponible sin licencia de {len(no_enc)} fichas** "
+                "(no hay un mes anterior sin licencia). "
+                + (f"Para {len(con_sb)} se usará el **sueldo base contractual** "
+                   "(Sueldo Base o Base contrato de EmpleadosTW). " if con_sb else "")
+                + ((f"**{sin_sb} no tiene sueldo base**: quedará fuera del archivo de salida "
+                    "y se informará en un reporte para el cliente." if sin_sb == 1 else
+                    f"**{sin_sb} no tienen sueldo base**: quedarán fuera del archivo de salida "
+                    "y se informarán en un reporte para el cliente.") if sin_sb else ""))
         with st.expander(f"✍️ Ingresar imponibles faltantes ({len(no_enc)})", expanded=True):
             st.caption("No hay un mes sin licencia para estas fichas. Ingresa el imponible "
                        f"si lo tienes; si lo dejas vacío quedará **{isl.NO_ENCONTRADO}** "
@@ -1341,8 +1351,18 @@ if e1:
                 key=f"editor_{e1['periodo']}")
             manual = {f['FICHA']: f['IMPONIBLE'] for f in editado
                       if f.get('IMPONIBLE') not in (None, '')}
-            if st.button(f"💾 Aplicar imponibles ingresados ({len(manual)})",
-                         disabled=not manual):
+            # Sueldo base contractual en todas las fichas que no tienen un imponible digitado
+            con_sueldo = {r['ficha']: round(n(r.get('sueldo_base'))) for r in con_sb}
+            todos = {**con_sueldo, **manual}
+            b1, b2 = st.columns(2)
+            aplicar = b1.button(f"💾 Aplicar imponibles ingresados ({len(manual)})",
+                                disabled=not manual)
+            if b2.button(f"📋 Aplicar sueldo base a todas ({len(todos)})",
+                         disabled=not con_sueldo,
+                         help="Usa el sueldo base contractual como imponible en todas las "
+                              "fichas; los imponibles que ya digitaste se respetan."):
+                manual, aplicar = todos, True
+            if aplicar:
                 with Avance([('entrada', "Actualizando archivo de entrada", T['entrada']),
                              ('desc', "Actualizando informe", 1)]) as av:
                     av.paso('entrada')
@@ -1356,7 +1376,8 @@ if e1:
                 st.rerun()
 
     st.success(f"✅ Archivo de entrada listo"
-               + (f" ({e1['manuales']} imponibles ingresados a mano)" if e1['manuales'] else ""))
+               + (f" ({e1['manuales']} imponibles ingresados a mano o con sueldo base)"
+                  if e1['manuales'] else ""))
     d1, d2, d3 = st.columns(3)
     d1.download_button(f"⬇️ {isl.nombre_entrada(e1['periodo'])}", e1['entrada'],
                        file_name=isl.nombre_entrada(e1['periodo']), mime=XLSX_MIME)
