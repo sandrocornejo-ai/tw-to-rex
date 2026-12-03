@@ -51,8 +51,14 @@ Por línea de comandos (solo Etapa 1): `python imp_sin_lic.py "CIERRE TWRRHH MAY
    - `IMP SL SIS` = (IMP SIN LIC / 30) × DIAS LICENCIA (máximo 30 días).
    Si no hay mes sin licencia se puede ingresar el imponible a mano; si no, IMP SIN LIC queda
    "Imp no encontrado" e IMP SL SIS = (Sueldo Base del listado de empleados / 30) × DIAS LICENCIA (máx. 30).
+   Si Sueldo Base viene vacío se usa `Base contrato` de la misma fila. Sin ninguno de los dos, IMP SL SIS
+   también queda "Imp no encontrado".
    Descargas: `<MES AAAA> IMP SIN LIC.xlsx` e informe `ImpSinLic <MES AAAA>.xlsx` (RUT, FICHA, CONTRATO, SUELDO CONTRATO, DIAS LICENCIA, ULT IMP SIN LIC, IMP IMP SIS).
 3. **Etapa 2 — Archivo de salida:** transforma el archivo de la Etapa 1 al formato Rex+.
+   Las fichas con licencia con IMP SIN LIC e IMP SL SIS = "Imp no encontrado" (sin imponible sin licencia
+   ni sueldo base) quedan **fuera de la salida completas** y se informan en
+   `Fichas sin imponible <MES AAAA>.xlsx`, para que el cliente informe el último imponible sin licencia.
+   Con ese dato se ingresa el imponible en la Etapa 1 y se vuelve a generar. Aplica a EST y TWRRHH.
 
 Cada etapa muestra una barra de avance por pasos (paso actual, % y tiempo transcurrido) y la lista de pasos terminados con su duración. En los pasos que no se pueden medir (abrir o guardar un Excel) la barra sigue avanzando sola hasta el 95 % del paso.
 

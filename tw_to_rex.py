@@ -42,7 +42,7 @@ HABERES_NEGATIVOS = {
 EXCLUIR_DE_EXENTOS = set()   # SOBREGIRO (compensaSobre) sí entra en rentas no gravadas
 
 # Conceptos que siempre generan fila aunque monto sea 0
-SIEMPRE_GENERAR = {'impuesto', 'cesEmpleado'}
+SIEMPRE_GENERAR = {'impuesto', 'cesEmpleado', 'sueldoBase'}
 
 # Meses en español → número
 MESES_ES = {
@@ -526,10 +526,9 @@ for fila_n, row in enumerate(tw_data, start=9):
         ])
         n_filas_gen[0] += 1
 
-    # ── sueldoBase ─────────────────────────────────────────────────
+    # ── sueldoBase (siempre, aunque sea 0) ─────────────────────────
     v_sueldo = n(safe_val(row, IDX_SUELDO))
-    if v_sueldo != 0:
-        fila('sueldoBase', v_sueldo, monto_init=base_contrato)
+    fila('sueldoBase', v_sueldo, monto_init=base_contrato)
 
     # ── Haberes afectos (excepto sueldoBase que ya se agregó) ──────
     # Agrupar por id_concepto (pueden haber columnas múltiples → mismo concepto)

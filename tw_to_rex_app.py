@@ -26,7 +26,7 @@ HABERES_NEGATIVOS = isl.HABERES_NEGATIVOS   # incluye los nombres de TWRRHH
 
 EXCLUIR_DE_EXENTOS = set()   # SOBREGIRO (compensaSobre) sí entra en rentas no gravadas
 
-SIEMPRE_GENERAR = {'impuesto'}   # cesEmpleado solo se genera si su monto es distinto de cero
+SIEMPRE_GENERAR = {'impuesto', 'sueldoBase'}   # cesEmpleado solo se genera si su monto es distinto de cero
 
 MESES_ES = {
     'ENERO': '01', 'FEBRERO': '02', 'MARZO': '03', 'ABRIL': '04',
@@ -109,21 +109,35 @@ def afecto_desde_monto(id_concepto, monto, cotiz):
         return None
     return round(monto / tasa) if tasa > 0 else None
 
-# ── Parcial7 / Parcial8 (solo con licencia; 0 en cualquier otro caso) ─────
-# Parcial7 = IMP SIN LIC (columna agregada en la Etapa 1)
-# Parcial8: isapre       -> min(suma haberes afectos, topeImp_pesos_afp)
-#           cesAporteSol -> min(suma haberes afectos, topeCes_pesos)
+# ── Parcial7 / Parcial8 ───────────────────────────────────────────────────
+# Con licencia (DIAS LICENCIA > 0):
+#   Parcial7 = IMP SIN LIC (columna agregada en la Etapa 1) en PARCIAL7_CON_LIC
+#   Parcial8: isapre       -> min(suma haberes afectos, topeImp_pesos_afp)
+#             cesAporteSol -> min(suma haberes afectos, topeCes_pesos)
+# Sin licencia (DIAS LICENCIA = 0):
+#   Parcial7: impuesto     -> Total de rebajas por LLSS
+#   Parcial8: isapre       -> topeImp_pesos_afp (tope imponible del mes)
+#             cesAporteSol -> min(suma haberes afectos, topeCes_pesos)
+#   Resto de conceptos: 0
 PARCIAL7_CON_LIC = {'mutual', 'isapre', 'cesAporteSol', 'aporteAFPemp', 'aporteFAPPCEV', 'sis'}
 PARCIAL8_TOPE_AFP = {'isapre'}
 PARCIAL8_TOPE_CES = {'cesAporteSol'}
 
 
-def calcular_parciales(id_concepto, dias_lic, imp_sin_lic, suma_afectos, tope_afp, tope_ces):
+def calcular_parciales(id_concepto, dias_lic, imp_sin_lic, suma_afectos, tope_afp, tope_ces,
+                       total_reb_llss=0):
     """Retorna (Parcial7, Parcial8) del concepto."""
-    if dias_lic <= 0:
-        return 0, 0
     suma = max(suma_afectos, 0)
     tope = lambda v, t: min(v, t) if t > 0 else v
+    if dias_lic <= 0:
+        p7 = total_reb_llss if id_concepto == 'impuesto' else 0
+        if id_concepto in PARCIAL8_TOPE_AFP:
+            p8 = tope_afp
+        elif id_concepto in PARCIAL8_TOPE_CES:
+            p8 = tope(suma, tope_ces)
+        else:
+            p8 = 0
+        return p7, p8
     p7 = imp_sin_lic if id_concepto in PARCIAL7_CON_LIC else 0
     if id_concepto in PARCIAL8_TOPE_AFP:
         p8 = tope(suma, tope_afp)
@@ -574,6 +588,8 @@ def procesar(tw_bytes, equiv_bytes, emp_bytes, params_bytes, cot_bytes, asig_byt
     IDX_IMP1      = col_idx('IMPUESTO UNICO')
     IDX_IMP2      = col_idx('IMPUESTO UNICO DOBLE CONTRATO')
     IDX_SEG_SES   = col_idx('SEG SES TRAB')
+    IDX_NOMBRE    = col_idx('NOMBRE')
+    IDX_F_INICIO  = col_idx('FECHA INICIO')
 
     APV_COLS = [i for c, i in [
         ('APV',        col_idx('APV')),
@@ -609,6 +625,7 @@ def procesar(tw_bytes, equiv_bytes, emp_bytes, params_bytes, cot_bytes, asig_byt
     n_procesados = 0
     n_filas_gen  = [0]
     advertencias = []
+    fichas_sin_imponible = []     # quedan fuera de la salida (reporte al cliente)
     total        = len(tw_data)
 
     def safe_val(row, idx):
@@ -640,6 +657,23 @@ def procesar(tw_bytes, equiv_bytes, emp_bytes, params_bytes, cot_bytes, asig_byt
         base_contrato = n(emp.get('Base contrato', 0))
         n_contrato    = emp.get('N° Contrato', '') if emp else ''
         jornada       = 'P' if horas_sem < 31 else 'C'
+
+        # Licencia sin imponible sin licencia (IMP SIN LIC = "Imp no encontrado")
+        # y sin Sueldo Base ni Base contrato (IMP SL SIS = "Imp no encontrado"):
+        # la ficha completa queda fuera de la salida y va al reporte para el cliente.
+        v_sl_sis = safe_val(row, IDX_IMP_SL_SIS)
+        if (dias_lic > 0 and isl.es_no_encontrado(safe_val(row, IDX_IMP_SIN_LIC))
+                and (isl.es_no_encontrado(v_sl_sis) or n(v_sl_sis) <= 0)):
+            f_ini = safe_val(row, IDX_F_INICIO)
+            fichas_sin_imponible.append({
+                'PERÍODO': periodo, 'RUT': rut, 'FICHA': ficha,
+                'NOMBRE': safe_val(row, IDX_NOMBRE), 'N° CONTRATO': n_contrato,
+                'FECHA INICIO': f_ini.strftime('%d-%m-%Y') if hasattr(f_ini, 'strftime') else f_ini,
+                'DIAS LICENCIA': int(dias_lic) if float(dias_lic).is_integer() else dias_lic,
+            })
+            advertencias.append(f"Fila {fila_n}: FICHA '{ficha}' fuera de la salida: licencia sin "
+                                "imponible sin licencia ni sueldo base (ver Fichas sin imponible)")
+            continue
 
         # Sumas de haberes
         suma_afectos = 0.0
@@ -688,7 +722,8 @@ def procesar(tw_bytes, equiv_bytes, emp_bytes, params_bytes, cot_bytes, asig_byt
         def fila(id_concepto, monto, afecto_val=0, id_inst=None, cotiz=None,
                  total_reb=0, rentas_ng=0, monto_init=0):
             parcial7, parcial8 = calcular_parciales(id_concepto, dias_lic, imp_sin_lic,
-                                                    suma_afectos, tope_afp, tope_ces)
+                                                    suma_afectos, tope_afp, tope_ces,
+                                                    total_rebajas_llss)
             output_rows.append([
                 periodo,
                 rut,
@@ -714,12 +749,11 @@ def procesar(tw_bytes, equiv_bytes, emp_bytes, params_bytes, cot_bytes, asig_byt
             ])
             n_filas_gen[0] += 1
 
-        # sueldoBase = SUELDO DEL MES + SUELDO POR VACACIONES
+        # sueldoBase = SUELDO DEL MES + SUELDO POR VACACIONES (siempre, aunque sea 0)
         v_sueldo      = n(safe_val(row, IDX_SUELDO))
         v_vac         = n(safe_val(row, IDX_VAC))
         v_sueldo_base = v_sueldo + v_vac
-        if v_sueldo_base != 0:
-            fila('sueldoBase', v_sueldo_base, monto_init=base_contrato)
+        fila('sueldoBase', v_sueldo_base, monto_init=base_contrato)
 
         # sueldoBaseVac — solo si SUELDO POR VACACIONES > 0
         if v_vac > 0:
@@ -856,6 +890,7 @@ def procesar(tw_bytes, equiv_bytes, emp_bytes, params_bytes, cot_bytes, asig_byt
         'empleados': n_procesados,
         'filas': n_filas_gen[0],
         'advertencias': len(advertencias),
+        'fichas_sin_imponible': fichas_sin_imponible,
     }
     return output_rows, advertencias, stats
 
@@ -1292,7 +1327,9 @@ if e1:
         with st.expander(f"✍️ Ingresar imponibles faltantes ({len(no_enc)})", expanded=True):
             st.caption("No hay un mes sin licencia para estas fichas. Ingresa el imponible "
                        f"si lo tienes; si lo dejas vacío quedará **{isl.NO_ENCONTRADO}** "
-                       "e IMP SL SIS se calculará con el Sueldo Base.")
+                       "e IMP SL SIS se calculará con el Sueldo Base (o Base contrato). "
+                       "Las fichas con SUELDO BASE en 0 quedarán fuera del archivo de salida "
+                       "y se informarán en un reporte para el cliente.")
             editado = st.data_editor(
                 [{'RUT': r['rut'], 'FICHA': r['ficha'], 'CONTRATO': r['contrato'],
                   'DIAS LICENCIA': r['dias_lic'], 'SUELDO BASE': round(r.get('sueldo_base') or 0),
@@ -1369,8 +1406,11 @@ if st.button("▶️ Generar archivo de salida", type="primary", disabled=not e1
         excel = generar_excel(output_rows, av.avance)
         dur = av.cerrar("Etapa 2 lista", limpiar=False)
         stt.update(label=f"✅ Etapa 2 lista en {dur}", state="complete", expanded=False)
+        sin_imp = stats.get('fichas_sin_imponible', [])
         st.session_state['e2'] = {
             'excel': excel, 'stats': stats, 'advertencias': advertencias,
+            'sin_imp_xlsx': (isl.generar_informe_sin_imponible(sin_imp, stats['periodo'])
+                             if sin_imp else None),
         }
     except Exception as e:
         av.cerrar(limpiar=False)
@@ -1392,6 +1432,14 @@ if e2:
     st.download_button("⬇️ Descargar salida_rex.xlsx", e2['excel'],
                        file_name=f"salida_rex_{stats['periodo']}.xlsx",
                        mime=XLSX_MIME, type="primary")
+    sin_imp = stats.get('fichas_sin_imponible', [])
+    if sin_imp:
+        st.error(f"⚠️ **{len(sin_imp)} fichas quedaron fuera del archivo de salida**: tienen "
+                 "licencia, no hay un mes sin licencia y no tienen Sueldo Base ni Base contrato "
+                 "en EmpleadosTW. Envía el reporte al cliente para que informe el último "
+                 "imponible sin licencia; luego ingrésalo en la Etapa 1 y vuelve a generar.")
+        st.download_button(f"⬇️ {isl.nombre_sin_imponible(stats['periodo'])}", e2['sin_imp_xlsx'],
+                           file_name=isl.nombre_sin_imponible(stats['periodo']), mime=XLSX_MIME)
     if advertencias:
         with st.expander(f"⚠️ Ver advertencias ({len(advertencias)})"):
             for a in advertencias[:200]:

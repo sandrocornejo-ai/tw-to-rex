@@ -10,7 +10,11 @@ topeImp_pesos_afp del mes encontrado (parametrosMesuales.xlsx).
 
 Si no encuentra ningún mes sin licencia, el imponible puede ingresarse a
 mano; si no se ingresa, queda "Imp no encontrado" y el SIS se calcula con
-el Sueldo Base del listado de empleados.
+el Sueldo Base del listado de empleados (si viene vacío, con Base contrato).
+Si tampoco hay Sueldo Base ni Base contrato, IMP SL SIS queda "Imp no
+encontrado": la Etapa 2 deja la ficha completa fuera de la salida y la
+informa en "Fichas sin imponible <MES AAAA>.xlsx" para que el cliente
+informe el último imponible sin licencia.
 
 Salidas:
   * Copia del archivo de entrada con la columna IMP SIN LIC insertada
@@ -358,7 +362,8 @@ def cargar_contratos(emp_fuente, avance=None, perfil=None, periodo=None):
                                         'Nombre contrato') if c in hdr)
     i_con = next(hdr.index(c) for c in ('Contrato', 'N° Contrato', 'Nº Contrato',
                                         'N° contrato') if c in hdr)
-    i_sb = next((hdr.index(c) for c in ('Sueldo Base', 'Base contrato') if c in hdr), None)
+    i_sb = hdr.index('Sueldo Base') if 'Sueldo Base' in hdr else None
+    i_bc = hdr.index('Base contrato') if 'Base contrato' in hdr else None
     i_rut = next((hdr.index(c) for c in ('Rut', 'RUT', 'Rut Empleado') if c in hdr), None)
     i_emp = next((hdr.index(c) for c in ('Id empresa', 'Empresa') if c in hdr), None)
     i_ini = next((hdr.index(c) for c in ('Fecha Inicio Contrato', 'Fecha inicio',
@@ -380,7 +385,10 @@ def cargar_contratos(emp_fuente, avance=None, perfil=None, periodo=None):
         c = r[i_con]
         if isinstance(c, float) and c.is_integer():
             c = int(c)
-        sb = n(r[i_sb]) if i_sb is not None and i_sb < len(r) else 0.0
+        # Sueldo Base; si viene vacío o en 0, Base contrato de la misma fila
+        sb = n(val(r, i_sb))
+        if sb <= 0:
+            sb = n(val(r, i_bc))
         rut = normalizar_rut(r[i_rut]) if i_rut is not None and i_rut < len(r) else ''
         d = {'contrato': c, 'sueldo_base': sb, 'rut': rut}
         if p['contrato_por_fecha']:
@@ -672,6 +680,55 @@ def generar_informe_sin_listado(filas, periodo):
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()
+
+
+# ─────────────────────────────────────────────────────────────────
+#  Informe para el cliente: fichas con licencia sin imponible sin
+#  licencia ni sueldo base (quedan fuera del archivo de salida)
+# ─────────────────────────────────────────────────────────────────
+
+SIN_IMPONIBLE_HEADERS = ['PERÍODO', 'RUT', 'FICHA', 'NOMBRE', 'N° CONTRATO', 'FECHA INICIO',
+                         'DIAS LICENCIA', 'ÚLTIMO IMPONIBLE SIN LICENCIA', 'MES DEL IMPONIBLE']
+SIN_IMPONIBLE_A_LLENAR = 2          # las 2 últimas columnas las completa el cliente
+
+
+def es_no_encontrado(v):
+    return isinstance(v, str) and v.strip() == NO_ENCONTRADO
+
+
+def generar_informe_sin_imponible(filas, periodo):
+    """filas: dicts con las claves de SIN_IMPONIBLE_HEADERS (las del cliente, vacías)."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = 'Sin imponible'
+    ws.append([f"Trabajadores con licencia en {nombre_periodo(periodo)} sin imponible "
+               f"sin licencia ni sueldo base: {len(filas)}"])
+    ws['A1'].font = Font(bold=True, size=12)
+    ws.append(["Por favor informe, para cada trabajador, el último imponible de un mes "
+               "sin licencia y el mes al que corresponde (columnas en amarillo)."])
+    ws.append(SIN_IMPONIBLE_HEADERS)
+    n_cols = len(SIN_IMPONIBLE_HEADERS)
+    for k, c in enumerate(ws[3], start=1):
+        c.font = Font(bold=True, color='FFFFFF')
+        c.fill = PatternFill('solid', fgColor='1E5591')
+    amarillo = PatternFill('solid', fgColor='FFF2CC')
+    for f in filas:
+        ws.append([f.get(h) for h in SIN_IMPONIBLE_HEADERS])
+        for c in ws[ws.max_row][n_cols - SIN_IMPONIBLE_A_LLENAR:]:
+            c.fill = amarillo
+    for fila in ws.iter_rows(min_row=4, min_col=n_cols - 1, max_col=n_cols - 1):
+        for c in fila:
+            c.number_format = '#,##0'
+    for i, w in enumerate((10, 13, 14, 34, 12, 13, 13, 30, 20), start=1):
+        ws.column_dimensions[openpyxl.utils.get_column_letter(i)].width = w
+    ws.freeze_panes = 'A4'
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def nombre_sin_imponible(periodo):
+    return f"Fichas sin imponible {nombre_periodo(periodo)}.xlsx"
 
 
 def nombre_sin_listado(periodo):
