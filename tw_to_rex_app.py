@@ -1334,6 +1334,14 @@ if e1:
                     "y se informará en un reporte para el cliente." if sin_sb == 1 else
                     f"**{sin_sb} no tienen sueldo base**: quedarán fuera del archivo de salida "
                     "y se informarán en un reporte para el cliente.") if sin_sb else ""))
+        if con_sb:
+            st.download_button(f"⬇️ {isl.nombre_revisar_sueldo(e1['periodo'])}",
+                               isl.generar_informe_revisar_sueldo(res, e1['periodo']),
+                               file_name=isl.nombre_revisar_sueldo(e1['periodo']),
+                               mime=XLSX_MIME,
+                               help="Fichas que usarán el sueldo base de EmpleadosTW, para que "
+                                    "informen el sueldo base actual y el último imponible "
+                                    "de un mes sin licencia.")
         with st.expander(f"✍️ Ingresar imponibles faltantes ({len(no_enc)})", expanded=True):
             st.caption("No hay un mes sin licencia para estas fichas. Ingresa el imponible "
                        f"si lo tienes; si lo dejas vacío quedará **{isl.NO_ENCONTRADO}** "
@@ -1343,10 +1351,15 @@ if e1:
             editado = st.data_editor(
                 [{'RUT': r['rut'], 'FICHA': r['ficha'], 'CONTRATO': r['contrato'],
                   'DIAS LICENCIA': r['dias_lic'], 'SUELDO BASE': round(r.get('sueldo_base') or 0),
+                  'INICIO CONTRATO': r.get('inicio_contrato'),
                   'IMPONIBLE': None} for r in no_enc],
                 column_config={'IMPONIBLE': st.column_config.NumberColumn(
-                    'IMPONIBLE', min_value=0, step=1, format="%d")},
-                disabled=['RUT', 'FICHA', 'CONTRATO', 'DIAS LICENCIA', 'SUELDO BASE'],
+                    'IMPONIBLE', min_value=0, step=1, format="%d"),
+                    'INICIO CONTRATO': st.column_config.DateColumn(
+                    'INICIO CONTRATO', format="DD-MM-YYYY",
+                    help="Fecha de inicio del contrato de EmpleadosTW del que sale el sueldo base")},
+                disabled=['RUT', 'FICHA', 'CONTRATO', 'DIAS LICENCIA', 'SUELDO BASE',
+                          'INICIO CONTRATO'],
                 hide_index=True, width='stretch',
                 key=f"editor_{e1['periodo']}")
             manual = {f['FICHA']: f['IMPONIBLE'] for f in editado

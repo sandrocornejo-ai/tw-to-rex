@@ -199,8 +199,8 @@ MESES_ES = {
 }
 NOMBRE_MES = {v: k for k, v in MESES_ES.items()}
 
-INFORME_HEADERS = ['RUT', 'FICHA', 'CONTRATO', 'SUELDO CONTRATO', 'DIAS LICENCIA',
-                   'ULT IMP SIN LIC', 'IMP IMP SIS']
+INFORME_HEADERS = ['RUT', 'FICHA', 'CONTRATO', 'SUELDO CONTRATO', 'INICIO CONTRATO',
+                   'DIAS LICENCIA', 'ULT IMP SIN LIC', 'IMP IMP SIS']
 
 
 # ─────────────────────────────────────────────────────────────────
@@ -390,9 +390,9 @@ def cargar_contratos(emp_fuente, avance=None, perfil=None, periodo=None):
         if sb <= 0:
             sb = n(val(r, i_bc))
         rut = normalizar_rut(r[i_rut]) if i_rut is not None and i_rut < len(r) else ''
-        d = {'contrato': c, 'sueldo_base': sb, 'rut': rut}
+        d = {'contrato': c, 'sueldo_base': sb, 'rut': rut, 'inicio': fecha(val(r, i_ini))}
         if p['contrato_por_fecha']:
-            d.update(inicio=fecha(val(r, i_ini)), termino=fecha(val(r, i_ter)))
+            d.update(termino=fecha(val(r, i_ter)))
             por_ficha.setdefault(clave_ficha(r[i_fic]), []).append(d)
         else:
             por_ficha[clave_ficha(r[i_fic])] = [d]
@@ -410,6 +410,7 @@ def leer_mes(fuente, haberes_afectos, avance=None, perfil=None):
                                 perfil)
     i_fic, i_rut = col_clave(hdr, 'FICHA'), col_clave(hdr, 'RUT')
     i_lic = col_clave(hdr, COL_DIAS_LIC)
+    i_nom = hdr.index('NOMBRE') if 'NOMBRE' in hdr else None
     afectos = [(i, c) for i, c in enumerate(hdr) if c in haberes_afectos]
 
     fichas = {}
@@ -425,6 +426,7 @@ def leer_mes(fuente, haberes_afectos, avance=None, perfil=None):
             'rut': normalizar_rut(r[i_rut]),
             'dias_lic': n(r[i_lic]),
             'suma_afectos': suma,
+            'nombre': r[i_nom] if i_nom is not None and i_nom < len(r) else None,
         }
     return {'periodo': periodo, 'fichas': fichas}
 
@@ -449,7 +451,9 @@ def calcular(mes_actual, meses_previos, topes, contratos):
             continue
         emp = contratos.get(ficha) or {}
         res = {'rut': d['rut'], 'ficha': ficha, 'contrato': emp.get('contrato', ''),
+               'nombre': d.get('nombre'),
                'sueldo_base': emp.get('sueldo_base', 0.0),
+               'inicio_contrato': emp.get('inicio'),
                'dias_lic': d['dias_lic'], 'imp': None, 'mes_origen': None,
                'suma_afectos': None, 'tope': None}
         if ficha not in contratos:
@@ -604,12 +608,15 @@ def generar_informe(resultados, imp_manual=None):
         sis = sis_final(r, imp)
         dias = int(r['dias_lic']) if float(r['dias_lic']).is_integer() else r['dias_lic']
         sueldo = round(n(r.get('sueldo_base')))
-        ws.append([r['rut'], r['ficha'], r['contrato'], sueldo, dias, imp, sis])
-    for fila in ws.iter_rows(min_row=2, min_col=4, max_col=7):
+        ws.append([r['rut'], r['ficha'], r['contrato'], sueldo, r.get('inicio_contrato'),
+                   dias, imp, sis])
+    for fila in ws.iter_rows(min_row=2, min_col=4, max_col=8):
         for c in fila:
             if isinstance(c.value, (int, float)):
                 c.number_format = '#,##0'
-    for col, w in zip('ABCDEFG', (14, 14, 11, 18, 14, 18, 16)):
+            elif isinstance(c.value, dt.date):
+                c.number_format = 'DD-MM-YYYY'
+    for col, w in zip('ABCDEFGH', (14, 14, 11, 18, 16, 14, 18, 16)):
         ws.column_dimensions[col].width = w
     ws.freeze_panes = 'A2'
     buf = io.BytesIO()
@@ -725,6 +732,61 @@ def generar_informe_sin_imponible(filas, periodo):
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()
+
+
+# ─────────────────────────────────────────────────────────────────
+#  Informe: fichas que usarán el sueldo base de EmpleadosTW (sin último
+#  imponible sin licencia), para que se informe el sueldo base actual
+#  y el último imponible de un mes sin licencia
+# ─────────────────────────────────────────────────────────────────
+
+REVISAR_SB_HEADERS = ['PERÍODO', 'RUT', 'FICHA', 'NOMBRE', 'CONTRATO', 'DIAS LICENCIA',
+                      'SUELDO BASE EMPLEADOSTW', 'INICIO CONTRATO',
+                      'SUELDO BASE ACTUAL', 'ÚLTIMO IMPONIBLE SIN LICENCIA', 'MES DEL IMPONIBLE']
+REVISAR_SB_A_LLENAR = 3
+
+
+def fichas_con_sueldo_base(resultados):
+    """Fichas con licencia sin último imponible sin licencia que tienen sueldo base."""
+    return [r for r in resultados if r['imp'] is None and n(r.get('sueldo_base')) > 0]
+
+
+def generar_informe_revisar_sueldo(resultados, periodo):
+    filas = fichas_con_sueldo_base(resultados)
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = 'Revisar sueldo base'
+    ws.append([f"Trabajadores con licencia en {nombre_periodo(periodo)} sin un mes anterior "
+               f"sin licencia: {len(filas)}. Se usará el sueldo base de EmpleadosTW."])
+    ws['A1'].font = Font(bold=True, size=12)
+    ws.append(["Por favor informe el sueldo base actual y el último imponible de un mes sin "
+               "licencia, con el mes al que corresponde (columnas en amarillo)."])
+    ws.append(REVISAR_SB_HEADERS)
+    n_cols = len(REVISAR_SB_HEADERS)
+    for c in ws[3]:
+        c.font = Font(bold=True, color='FFFFFF')
+        c.fill = PatternFill('solid', fgColor='1E5591')
+    amarillo = PatternFill('solid', fgColor='FFF2CC')
+    for r in filas:
+        dias = int(r['dias_lic']) if float(r['dias_lic']).is_integer() else r['dias_lic']
+        ws.append([periodo, r['rut'], r['ficha'], r.get('nombre'), r['contrato'], dias,
+                   round(n(r.get('sueldo_base'))), r.get('inicio_contrato'), None, None, None])
+        fila = ws[ws.max_row]
+        fila[7].number_format = 'DD-MM-YYYY'
+        for c in fila[n_cols - REVISAR_SB_A_LLENAR:]:
+            c.fill = amarillo
+        for c in (fila[6], fila[8], fila[9]):
+            c.number_format = '#,##0'
+    for i, w in enumerate((10, 13, 14, 34, 10, 13, 22, 16, 20, 30, 20), start=1):
+        ws.column_dimensions[openpyxl.utils.get_column_letter(i)].width = w
+    ws.freeze_panes = 'A4'
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def nombre_revisar_sueldo(periodo):
+    return f"Revisar sueldo base {nombre_periodo(periodo)}.xlsx"
 
 
 def nombre_sin_imponible(periodo):
